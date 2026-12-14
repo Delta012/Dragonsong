@@ -2,7 +2,7 @@
 set_xmakever("2.8.2")
 
 -- includes
-includes("lib/commonlibsse-ng")
+includes("../CommonLibSSE-NG")
 
 -- set project
 set_project("Dragonsong")

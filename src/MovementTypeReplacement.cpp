@@ -1,7 +1,7 @@
-#include <cstring>
 #include <unordered_set>
 
 #include "MovementTypeReplacement.h"
+#include "DetourUtil.h"
 
 // Resolved by plugin name + in-plugin object ID, never a full form ID: the
 // load-order index in front of an object ID is not fixed and must not be hard-coded.
@@ -169,7 +169,6 @@ void InstallUpdateMovementHook()
 // Actor::SetMaximumMovementSpeed (SE 0x637f20 + AE 0x69b860; one id covers both).
 // The library does not declare it, so the signature below is manual.
 constexpr std::uint16_t kSetMaximumMovementSpeedId{ 37943 };
-constexpr std::size_t kTrampolineSize{ 128 };
 using SetMaximumMovementSpeedFn = bool (*)(RE::Actor*, RE::BGSMovementType*, void*);
 SetMaximumMovementSpeedFn g_originalSetMaximumMovementSpeed{ nullptr };
 
@@ -211,26 +210,6 @@ bool SetMaximumMovementSpeed_Hook(RE::Actor* actor, RE::BGSMovementType* form, v
     return result;
 }
 
-// Installs a detour at `target` via the SKSE trampoline: copies the 5-byte prologue into a
-// return stub, branches stub->target+5 and target->hook. `original` is set to the stub so the
-// hook can call the original. Returns false if `target` is null.
-template<typename Fn>
-bool InstallDetour(std::uintptr_t target, Fn hook, Fn& original) noexcept
-{
-    if (target == 0) {
-        return false;
-    }
-    std::uint8_t relocated[5];
-    std::memcpy(relocated, reinterpret_cast<void*>(target), sizeof(relocated));
-    auto& trampoline{ SKSE::GetTrampoline() };
-    auto* returnStub{ static_cast<std::uint8_t*>(trampoline.allocate(5 + 5)) };
-    REL::safe_write(reinterpret_cast<std::uintptr_t>(returnStub), relocated, sizeof(relocated));
-    trampoline.write_branch<5>(reinterpret_cast<std::uintptr_t>(returnStub) + 5, target + 5);
-    original = reinterpret_cast<Fn>(reinterpret_cast<std::uintptr_t>(returnStub));
-    trampoline.write_branch<5>(target, reinterpret_cast<std::uintptr_t>(hook));
-    return true;
-}
-
 // Resolves the Address Library ids and installs the swap detour. If StopMovement's id is
 // missing the swap still works but moving actors are not halted at swap start; if
 // SetMaximumMovementSpeed's id is missing the swap is disabled.
@@ -248,7 +227,6 @@ void InstallSwapHook() noexcept
         return;
     }
 
-    SKSE::AllocTrampoline(kTrampolineSize);
     if (!InstallDetour(setMaxTarget, &SetMaximumMovementSpeed_Hook, g_originalSetMaximumMovementSpeed)) {
         logger::error("Dragonsong: failed to install the SetMaximumMovementSpeed detour; movement type swap disabled.");
         return;
