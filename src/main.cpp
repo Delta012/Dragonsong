@@ -4,7 +4,7 @@
 // Shared trampoline for every detour hook this plugin installs (MovementTypeReplacement +
 // AttributesManagement). Allocated once at Init; replaces the deprecated per-feature
 // SKSE::AllocTrampoline calls, whose first invocation silently won the std::call_once.
-constexpr std::size_t kTrampolineSize{ 256 };
+constexpr std::size_t kTrampolineSize{ 2048 };
 
 void Listener(SKSE::MessagingInterface::Message* message) noexcept
 {

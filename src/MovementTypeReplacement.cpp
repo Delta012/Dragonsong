@@ -143,8 +143,7 @@ void ClearLegAnimationState(RE::Actor* actor) noexcept
     }
 }
 
-// While dual casting, scale the horizontal delta to zero (z untouched, so gravity and
-// vertical motion are unaffected) and stop the leg animation.
+// Roots the horizontal delta only; z is untouched, so gravity and vertical motion still work.
 RE::bhkCharacterController* UpdateMovement_Hook(RE::Actor* actor, float deltaTime, const RE::NiPoint3& delta)
 {
     RE::NiPoint3 scaled{ delta };
