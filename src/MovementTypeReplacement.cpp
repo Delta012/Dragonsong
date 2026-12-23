@@ -3,6 +3,11 @@
 #include "MovementTypeReplacement.h"
 #include "DetourUtil.h"
 
+// wingdi.h (Windows SDK) #defines the object-like macro GetObject -> GetObjectA/W for GDI's
+// ANSI/Unicode GetObject. Left defined, it silently renames BGSDefaultObjectManager::GetObject
+// at any call site, so undefine it; those lookups need the real member.
+#undef GetObject
+
 // Resolved by plugin name + in-plugin object ID, never a full form ID: the
 // load-order index in front of an object ID is not fixed and must not be hard-coded.
 constexpr std::string_view kBaseModName{ "Skyrim.esm" };
@@ -48,6 +53,52 @@ void ResolveMovementTypes() noexcept
     }
 
     logger::info("Dragonsong: movement types resolved: {} 0x{:06X} -> {} 0x{:06X}.", kBaseModName, kBaseLocalFormID, kDualCastModName, kDualCastLocalFormID);
+}
+
+// Swim movement types for the drained-state swap. The four forms live in Dragonsong.esp and are
+// resolved by editor ID. While an actor is swim-drained (insufficient stamina while swimming), the
+// swim movement type is swapped to the drained variant in SetMaximumMovementSpeed_Hook.
+struct SwimMovementTypes {
+    RE::BGSMovementType* swim{ nullptr };                // NPC_Swimming_MT
+    RE::BGSMovementType* swimArgonian{ nullptr };        // NPC_SwimmingArgonian_MT
+    RE::BGSMovementType* swimDrained{ nullptr };         // NPC_SwimmingDrained_MT
+    RE::BGSMovementType* swimArgonianDrained{ nullptr }; // NPC_SwimmingArgonianDrained_MT
+    [[nodiscard]] constexpr bool Ready() const noexcept
+    {
+        return swim != nullptr && swimArgonian != nullptr && swimDrained != nullptr && swimArgonianDrained != nullptr;
+    }
+};
+SwimMovementTypes g_swimTypes;
+
+void ResolveSwimMovementTypes() noexcept
+{
+    g_swimTypes.swim = RE::TESForm::LookupByEditorID<RE::BGSMovementType>("NPC_Swimming_MT");
+    g_swimTypes.swimArgonian = RE::TESForm::LookupByEditorID<RE::BGSMovementType>("NPC_SwimmingArgonian_MT");
+    g_swimTypes.swimDrained = RE::TESForm::LookupByEditorID<RE::BGSMovementType>("NPC_SwimmingDrained_MT");
+    g_swimTypes.swimArgonianDrained = RE::TESForm::LookupByEditorID<RE::BGSMovementType>("NPC_SwimmingArgonianDrained_MT");
+    if (!g_swimTypes.Ready()) {
+        logger::error("Dragonsong: swim movement types missing (swim={} argonian={} drained={} argonianDrained={}); swim drained swap disabled.",
+            static_cast<bool>(g_swimTypes.swim), static_cast<bool>(g_swimTypes.swimArgonian),
+            static_cast<bool>(g_swimTypes.swimDrained), static_cast<bool>(g_swimTypes.swimArgonianDrained));
+    } else {
+        logger::info("Dragonsong: swim movement types resolved; drained swap enabled.");
+    }
+}
+
+// Actors currently in the swim-drained state. Written by SetActorSwimDrained (main thread, from
+// the stamina drain logic) and read by the swap hook; only touched from the main thread.
+std::unordered_set<RE::Actor*> g_swimDrained;
+
+void SetActorSwimDrained(RE::Actor* a_actor, bool a_drained)
+{
+    if (!a_actor) {
+        return;
+    }
+    if (a_drained) {
+        g_swimDrained.insert(a_actor);
+    } else {
+        g_swimDrained.erase(a_actor);
+    }
 }
 
 // Flip to true to limit the swap to the player; left false so every dual-casting actor is affected.
@@ -147,7 +198,7 @@ void ClearLegAnimationState(RE::Actor* actor) noexcept
 RE::bhkCharacterController* UpdateMovement_Hook(RE::Actor* actor, float deltaTime, const RE::NiPoint3& delta)
 {
     RE::NiPoint3 scaled{ delta };
-    if (actor->IsDualCasting()) {
+    if (g_movementTypes.Ready() && actor->IsDualCasting()) {
         scaled.x *= kRootFactor;
         scaled.y *= kRootFactor;
         ClearLegAnimationState(actor);
@@ -185,6 +236,17 @@ bool SetMaximumMovementSpeed_Hook(RE::Actor* actor, RE::BGSMovementType* form, v
     const bool isDualCasting{ actor->IsDualCasting() };
     if (form == g_movementTypes.base && isDualCasting) {
         form = g_movementTypes.dualCast;
+    }
+
+    // Swim drained swap: while the actor is swim-drained (insufficient stamina while swimming),
+    // swap the swim movement type to the drained variant. Argonian swim type maps to the Argonian
+    // drained swim type. Independent of the dual-cast swap above.
+    if (g_swimTypes.Ready() && g_swimDrained.count(actor) != 0) {
+        if (form == g_swimTypes.swim) {
+            form = g_swimTypes.swimDrained;
+        } else if (form == g_swimTypes.swimArgonian) {
+            form = g_swimTypes.swimArgonianDrained;
+        }
     }
 
     // Gated on IsDualCasting (not the form), so it does not depend on which form the game passed this call.
@@ -237,9 +299,16 @@ void InstallSwapHook() noexcept
 void InstallMovementTypeReplacement()
 {
     ResolveMovementTypes();
-    if (g_movementTypes.Ready()) {
+    ResolveSwimMovementTypes();
+    // The swap hook carries the dual-cast swap and the swim drained swap, so install it when
+    // either is resolvable.
+    if (g_movementTypes.Ready() || g_swimTypes.Ready()) {
         InstallSwapHook();
-        InstallVelSetterHook();
-        InstallUpdateMovementHook();
     }
+    if (g_movementTypes.Ready()) {
+        InstallVelSetterHook();
+    }
+    // The delta root hook also carries the per-frame force-unsneak sneak-bit clear, a core
+    // stamina feature independent of the dual-cast swap, so install it unconditionally.
+    InstallUpdateMovementHook();
 }

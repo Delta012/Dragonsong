@@ -2,6 +2,8 @@
 
 #include "DetourUtil.h"
 
+#include "MovementTypeReplacement.h"
+
 #include <cstdint>
 #include <cstring>
 #include <unordered_map>
@@ -166,12 +168,15 @@ namespace
     RE::Setting*    g_spellCastBase                        = nullptr;
     RE::Setting*    g_dualCastMult                         = nullptr;
     RE::Setting*    g_concSpellCastBase                    = nullptr;
-    // Equipment-load (carry-weight) step-function multipliers (Step 7, Part B); the 4 GMSTs scale
-    // ALL stamina costs by equipped-weight / carry-weight tier.
-    RE::Setting*    g_carryMult25                         = nullptr;
-    RE::Setting*    g_carryMult50                         = nullptr;
-    RE::Setting*    g_carryMult75                         = nullptr;
-    RE::Setting*    g_carryMult100                        = nullptr;
+    // Movement stamina base settings (sprint/sneak/jump/swim). Each is a per-second or one-shot
+    // base scaled at use time by GetEquipmentLoadMultiplier(actor).
+    RE::Setting*    g_sprintBase                          = nullptr;
+    RE::Setting*    g_sneakBase                           = nullptr;
+    RE::Setting*    g_jumpBase                            = nullptr;
+    RE::Setting*    g_swimBase                            = nullptr;
+    // Previous frame's swim-drained state — detects the transition INTO the drained state so the
+    // flash + message fires once, not every frame while drained. Player-only (BSTimerUpdate_Hook).
+    bool g_prevSwimDrained{ false };
     RE::BGSKeyword* g_armorShield = nullptr;
 
     int g_staminaSettingsResolved = 0;
@@ -201,6 +206,10 @@ namespace
     // 37169: sheathed instead of lowering). Null-guarded; a missing id only disables the interrupt.
     using PlayerControlsSubFn = std::uint64_t (*)(RE::PlayerControls*, int, int);
     PlayerControlsSubFn g_playerControlsSub{ nullptr };
+    // Trampoline for the PlayerControls::sub detour (sneak re-entry deny). Set by InstallDetour;
+    // g_playerControlsSub points at the detoured address, so existing callers (bow draw, force-
+    // unsneak) route through PlayerControlsSub_Hook, whose gate allows them.
+    PlayerControlsSubFn g_originalPlayerControlsSub{ nullptr };
 
     // One-shot guard for the draw interrupt: the PlayerControls::sub call is triggered once per
     // draw episode and re-armed when the actor leaves the draw/aim family (attack state no longer
@@ -491,14 +500,28 @@ namespace
         seedFloat("fStaminaSpellCastBase");
         seedFloat("fStaminaDualCastMult");
         seedFloat("fStaminaConcSpellCastBase");
-        seedFloat("fStaminaModifierCarryWeightMult25");
-        seedFloat("fStaminaModifierCarryWeightMult50");
-        seedFloat("fStaminaModifierCarryWeightMult75");
-        seedFloat("fStaminaModifierCarryWeightMult100");
         seedFloat("fStaminaRegenDelayMax");
         // fMagickaRegenDelayMax is read by value in InstallAttributesManagement; seed it here so
         // that read picks up the ESP value instead of the game-registered one.
         seedFloat("fMagickaRegenDelayMax");
+        seedFloat("fStaminaSprintBase");
+        seedFloat("fStaminaSneakBase");
+        seedFloat("fStaminaJumpBase");
+        seedFloat("fStaminaSwimBase");
+
+        // Vanilla sprint drain is REPLACED by fStaminaSprintBase x
+        // equipment-load multiplier (applied in BSTimerUpdate_Hook, gated on IsSprinting). Zero
+        // the three game-registered vanilla sprint GMSTs so the vanilla drain contributes 0.
+        // They are not in the ESP, so they are zeroed in place rather than seeded.
+        if (RE::Setting* s{ collection->GetSetting("fSprintStaminaDrainMult") }) {
+            s->SetFloat(0.0f);
+        }
+        if (RE::Setting* s{ collection->GetSetting("fSprintStaminaWeightBase") }) {
+            s->SetFloat(0.0f);
+        }
+        if (RE::Setting* s{ collection->GetSetting("fSprintStaminaWeightMult") }) {
+            s->SetFloat(0.0f);
+        }
 
         // String GMST: the insufficient-stamina HUD message.
         seedString("sActionInsufficientStamina");
@@ -529,11 +552,11 @@ namespace
         g_spellCastBase         = ResolveStaminaSetting(collection, "fStaminaSpellCastBase");
         g_dualCastMult          = ResolveStaminaSetting(collection, "fStaminaDualCastMult");
         g_concSpellCastBase     = ResolveStaminaSetting(collection, "fStaminaConcSpellCastBase");
-        g_carryMult25          = ResolveStaminaSetting(collection, "fStaminaModifierCarryWeightMult25");
-        g_carryMult50          = ResolveStaminaSetting(collection, "fStaminaModifierCarryWeightMult50");
-        g_carryMult75          = ResolveStaminaSetting(collection, "fStaminaModifierCarryWeightMult75");
-        g_carryMult100         = ResolveStaminaSetting(collection, "fStaminaModifierCarryWeightMult100");
         g_regenDelayMax         = ResolveStaminaSetting(collection, "fStaminaRegenDelayMax");
+        g_sprintBase          = ResolveStaminaSetting(collection, "fStaminaSprintBase");
+        g_sneakBase           = ResolveStaminaSetting(collection, "fStaminaSneakBase");
+        g_jumpBase            = ResolveStaminaSetting(collection, "fStaminaJumpBase");
+        g_swimBase            = ResolveStaminaSetting(collection, "fStaminaSwimBase");
         // String GMST (not a float): resolved by name, read live via GetString() at use time.
         g_insufficientStaminaMsg = ResolveStaminaSetting(collection, "sActionInsufficientStamina");
 
@@ -598,11 +621,11 @@ namespace
         logSetting("fStaminaSpellCastBase",         g_spellCastBase);
         logSetting("fStaminaDualCastMult",          g_dualCastMult);
         logSetting("fStaminaConcSpellCastBase",     g_concSpellCastBase);
-        logSetting("fStaminaModifierCarryWeightMult25",  g_carryMult25);
-        logSetting("fStaminaModifierCarryWeightMult50",  g_carryMult50);
-        logSetting("fStaminaModifierCarryWeightMult75",  g_carryMult75);
-        logSetting("fStaminaModifierCarryWeightMult100", g_carryMult100);
         logSetting("fStaminaRegenDelayMax",         g_regenDelayMax);
+        logSetting("fStaminaSprintBase",         g_sprintBase);
+        logSetting("fStaminaSneakBase",          g_sneakBase);
+        logSetting("fStaminaJumpBase",           g_jumpBase);
+        logSetting("fStaminaSwimBase",           g_swimBase);
 
         // String GMST: logged with GetString() (NOT the float logSetting lambda above).
         if (g_insufficientStaminaMsg) {
@@ -627,16 +650,13 @@ namespace
     }
 
     // ---- Equipment-load (carry-weight) stamina multiplier (Step 7, Part B) -----------------
-    // Step-function multiplier applied to ALL stamina costs (normal/power/bash attacks, block,
-    // bow drain, shot, spell cast). ratio = equipped weight / GetActorValue(kCarryWeight); the
-    // equipped weight is recomputed fresh via Actor::CalcEquippedWeight (see below), NOT the
-    // stale GetEquippedWeight() cache.
-    // the four fStaminaModifierCarryWeightMult* GMSTs scale the cost by load tier:
-    //   ratio >= 1.00 -> Mult100, >= 0.75 -> Mult75, >= 0.50 -> Mult50, >= 0.25 -> Mult25,
-    //   else x1.0. Settings are read live via GetFloat() (cached pointers, never baked values);
-    // a missing setting contributes x1.0 (no penalty) and negatives clamp to 0. maxCarry <= 0 or
-    // equipped weight <= 0 -> x1.0. Denominator is kCarryWeight via AsActorValueOwner() (NOT
-    // GetTotalCarryWeight), per the binding spec.
+    // Linear multiplier applied to ALL stamina costs (normal/power/bash attacks, block, bow drain,
+    // shot, spell cast). ratio = equipped weight / GetActorValue(kCarryWeight), clamped to [0, 1];
+    // the equipped weight is recomputed fresh via Actor::CalcEquippedWeight (see below), NOT the
+    // stale GetEquippedWeight() cache. factor = 0.5 + 1.5 * ratio: x0.5 at 0% load (nothing
+    // equipped), x2.0 at 100% load (equipped == carry capacity), linear in between. maxCarry <= 0
+    // -> x1.0 (degenerate). Denominator is kCarryWeight via AsActorValueOwner() (NOT
+    // GetTotalCarryWeight).
 
     // Actor::CalcEquippedWeight — Address Library id SE 37016 / AE 38044 (RVA 0x6a3330, AE 1.6.1170).
     // float(Actor* this). Recomputes the full worn/equipped weight by walking the actor's inventory
@@ -664,30 +684,25 @@ namespace
         }
         // Fresh recalc preferred; GetEquippedWeight() is a stale cache (see g_calcEquippedWeight).
         const float equipped{ g_calcEquippedWeight ? g_calcEquippedWeight(a_actor) : a_actor->GetEquippedWeight() };
-        if (equipped <= 0.0f) {
-            return 1.0f;
-        }
-        const float ratio{ equipped / maxCarry };
+        // Linear equip-load factor: 0.5x at 0% load rising to 2.0x at 100% load, clamped to [0, 1].
+        const float ratio{ std::clamp(equipped / maxCarry, 0.0f, 1.0f) };
+        return 0.5f + 1.5f * ratio;
+    }
 
-        auto tierMult = [](RE::Setting* a_setting) -> float {
-            if (!a_setting) {
-                return 1.0f;
-            }
-            const float value{ a_setting->GetFloat() };
-            return (value < 0.0f) ? 0.0f : value;
-        };
-
-        float mult{ 1.0f };
-        if (ratio <= 0.25f) {
-            mult = tierMult(g_carryMult25);
-        } else if (ratio <= 0.50f) {
-            mult = tierMult(g_carryMult50);
-        } else if (ratio <= 0.75f) {
-            mult = tierMult(g_carryMult75);
-        } else {
-            mult = tierMult(g_carryMult100);
+    // ---- Movement stamina (sprint/sneak/jump/swim) -----------------------------------------
+    // Shared cost formula: base x equipment-load multiplier. base is the per-action GMST
+    // (fStaminaSprintBase / fStaminaSneakBase / fStaminaJumpBase / fStaminaSwimBase), read live
+    // via GetFloat(); negatives clamp to 0; a missing base contributes 0 (feature disabled).
+    float GetMovementStaminaCost(RE::Setting* a_base, RE::Actor* a_actor)
+    {
+        if (!a_base || !a_actor) {
+            return 0.0f;
         }
-        return mult;
+        float baseValue{ a_base->GetFloat() };
+        if (baseValue < 0.0f) {
+            baseValue = 0.0f;
+        }
+        return baseValue * GetEquipmentLoadMultiplier(a_actor);
     }
 
     // ---- Spell-cast stamina (Step 7, Part C) ------------------------------------------------
@@ -1106,6 +1121,101 @@ namespace
         return result;
     }
 
+    // ---- Movement stamina: sneak deny + jump deny (manual signatures) -----------------------
+    // Actor::SetSneaking (relib 37951) and Actor::Jump (relib 37257) are NOT declared in
+    // CommonLibSSE, so they are resolved by Address Library id with manual signatures. SetSneaking
+    // is a standard setter (void(Actor*, bool)); Jump's signature is a best guess (bool(Actor*,
+    // bool)) — on x64 an extra/ignored argument is harmless, but a wrong signature crashes on call,
+    // so verify in-game.
+    using SetSneakingFn = void (*)(RE::Actor*, bool);
+    SetSneakingFn g_originalSetSneaking{ nullptr };
+
+    // Force-unsneak (vanilla force-exit): FUN_14067fac0 (relib 37592) resets the movement input
+    // state (clears movement-state bits 10-13 of the character controller). Part of the vanilla
+    // force-exit sequence replicated when stamina runs out mid-sneak. void(Actor*).
+    using MovementInputResetFn = void (*)(RE::Actor*);
+    MovementInputResetFn g_movementInputReset{ nullptr };
+
+    using JumpFn = bool (*)(RE::Actor*, bool);
+    JumpFn g_originalJump{ nullptr };
+
+    void SetSneaking_Hook(RE::Actor* a_actor, bool a_sneak)
+    {
+        // Deny STARTING to sneak (a_sneak == true) for the player when stamina cannot sustain it.
+        // Stopping (a_sneak == false) is always allowed. The force-unsneak from the drain logic
+        // calls g_originalSetSneaking directly, bypassing this hook.
+        auto* player{ RE::PlayerCharacter::GetSingleton() };
+        if (a_actor == player && a_sneak) {
+            const float cost{ GetMovementStaminaCost(g_sneakBase, a_actor) };
+            if (auto* avo{ a_actor->AsActorValueOwner() }) {
+                const float currentStamina{ avo->GetActorValue(RE::ActorValue::kStamina) };
+                if (currentStamina < cost) {
+                    RE::FlashHUDMeter(RE::ActorValue::kStamina);
+                    ShowInsufficientStaminaMessage();
+                    return;
+                }
+            }
+        }
+        g_originalSetSneaking(a_actor, a_sneak);
+    }
+
+    bool Jump_Hook(RE::Actor* a_actor, bool a_param2)
+    {
+        // One-shot jump stamina cost for the player. Deny (skip the original) when stamina cannot
+        // afford the jump; otherwise charge the cost after the jump succeeds.
+        auto* player{ RE::PlayerCharacter::GetSingleton() };
+        if (a_actor != player) {
+            return g_originalJump(a_actor, a_param2);
+        }
+        const float cost{ GetMovementStaminaCost(g_jumpBase, a_actor) };
+        if (auto* avo{ a_actor->AsActorValueOwner() }) {
+            const float currentStamina{ avo->GetActorValue(RE::ActorValue::kStamina) };
+            if (currentStamina < cost) {
+                RE::FlashHUDMeter(RE::ActorValue::kStamina);
+                ShowInsufficientStaminaMessage();
+                return false;
+            }
+            const bool result{ g_originalJump(a_actor, a_param2) };
+            if (cost > 0.0f && cost <= currentStamina) {
+                avo->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -cost);
+            }
+            return result;
+        }
+        return g_originalJump(a_actor, a_param2);
+    }
+
+    // ---- Sneak re-entry deny (posture lever) ------------------------------------------------
+    // The voluntary sneak entry (SneakHandler::ProcessButton, id 42431) and the Papyrus
+    // StartSneaking both assert the crouch posture by calling PlayerControls::sub (id 42350)
+    // with (controls, 0x3b, 2) BEFORE Actor::SetSneaking sets the 0x200 movement flag (which
+    // happens later via the anim-graph event). The SetSneaking deny (above) blocks the flag but
+    // NOT the posture, so below the sneak-walk cost the player could re-enter a "zombie sneak"
+    // (crouched + sneak-walking, IsSneaking()==false, no drain, force-unsneak never re-fires).
+    // This detour blocks the posture lever. The gate is safe for every other caller of the shared
+    // dispatcher: bow draw uses actionID 0x34, jump/swim use other ids, and the vanilla force-exit
+    // + force-unsneak call it with IsSneaking()==true (allowed).
+    std::uint64_t PlayerControlsSub_Hook(RE::PlayerControls* a_controls, int a_actionID, int a_value)
+    {
+        if (a_actionID == 0x3b && a_value == 2) {
+            if (auto* player{ RE::PlayerCharacter::GetSingleton() }) {
+                if (auto* state{ player->AsActorState() }) {
+                    if (!state->IsSneaking()) {
+                        const float cost{ GetMovementStaminaCost(g_sneakBase, player) };
+                        if (auto* avo{ player->AsActorValueOwner() }) {
+                            const float currentStamina{ avo->GetActorValue(RE::ActorValue::kStamina) };
+                            if (currentStamina < cost) {
+                                RE::FlashHUDMeter(RE::ActorValue::kStamina);
+                                ShowInsufficientStaminaMessage();
+                                return 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return g_originalPlayerControlsSub(a_controls, a_actionID, a_value);
+    }
+
     // ---- Step 6: bow draw + crossbow aim stamina drain + shot cost (FINAL FORMULA SET 8/9) ----
     //
     // Vanilla has NO bow-draw / crossbow-aim stamina path: the fStaminaDrawBowBase and
@@ -1138,6 +1248,26 @@ namespace
     //
     // No HUD flash here: the drain is continuous and the stamina meter already shows it falling;
     // the one-shot FlashHUDMeter is reserved for the attack-gate deny (Steps 4/5).
+
+    // Shot cost = fStaminaAttack{Bow,Crossbow}Base x (1 + weaponWeight/100) x equipment-load
+    // multiplier. Single source of truth for the draw-interrupt deny threshold and the release
+    // one-shot charge (both call this, so the formula cannot drift). Missing base -> 0 (free shot:
+    // no interrupt, no charge). Negatives clamp to 0.
+    float GetShotCost(RE::TESObjectWEAP* a_weap, RE::Actor* a_player, WeaponType a_type)
+    {
+        RE::Setting* shotBase{ g_attackBase[static_cast<std::size_t>(a_type)] };
+        if (!shotBase) {
+            return 0.0f;
+        }
+        float shotCost{ shotBase->GetFloat() };
+        if (shotCost < 0.0f) {
+            shotCost = 0.0f;
+        }
+        shotCost *= (1.0f + a_weap->weight / 100.0f);
+        shotCost *= GetEquipmentLoadMultiplier(a_player);
+        return shotCost;
+    }
+
     using BSTimerUpdateFn = void (*)(RE::BSTimer*, std::int32_t);
     BSTimerUpdateFn g_originalBSTimerUpdate{ nullptr };
 
@@ -1164,6 +1294,28 @@ namespace
             return;
         }
 
+        // ---- Swim drained state (computed before the regen block so regen can be blocked) ----
+        // While swimming with insufficient stamina the actor is "drained": stamina regen is blocked
+        // (below) and the swim movement type is swapped to the drained variant (MovementTypeReplacement).
+        // The drained state persists while in water and clears when the actor stops swimming. The
+        // flash + message fires once on the transition INTO the drained state (g_prevSwimDrained).
+        bool swimDrained{ false };
+        if (state->IsSwimming()) {
+            const float swimRate{ GetMovementStaminaCost(g_swimBase, player) };
+            if (auto* swimAvo{ player->AsActorValueOwner() }) {
+                const float currentStamina{ swimAvo->GetActorValue(RE::ActorValue::kStamina) };
+                swimDrained = currentStamina < swimRate;
+            }
+            if (swimDrained && !g_prevSwimDrained) {
+                RE::FlashHUDMeter(RE::ActorValue::kStamina);
+                ShowInsufficientStaminaMessage();
+            }
+            SetActorSwimDrained(player, swimDrained);
+        } else {
+            SetActorSwimDrained(player, false);
+        }
+        g_prevSwimDrained = swimDrained;
+
         // ---- Stamina regen blocking (power attack / blocking / spell charging) ----
         // Suppress stamina regen while the player is power attacking, blocking, or charging/casting
         // a spell (mirrors how magicka does not regen while a spell is charging). The game gates
@@ -1178,10 +1330,90 @@ namespace
         // spellcasting).
         {
             constexpr float kRegenBlockDelay{ 0.1f };
-            if (player->IsPowerAttacking() || player->IsBlocking() || player->WhoIsCasting() != 0) {
+            if (player->IsPowerAttacking() || player->IsBlocking() || player->WhoIsCasting() != 0 || swimDrained) {
                 const float currentDelay{ player->GetRegenDelay(RE::ActorValue::kStamina) };
                 if (kRegenBlockDelay > currentDelay) {
                     player->UpdateRegenDelay(RE::ActorValue::kStamina, kRegenBlockDelay);
+                }
+            }
+        }
+
+        // ---- Movement stamina drains (sprint / sneak / swim) --------------------------------
+        // Per-second drains, placed before the bow/crossbow weapon gate so they run for every
+        // weapon (and unarmed). Each is gated on the corresponding actor state and uses the shared
+        // movement cost formula: base x equipment-load multiplier, as a per-second rate scaled by
+        // the frame delta. Clamped to current stamina (never negative).
+        //
+        // Skipped entirely while the game is paused (menu open): the actor-state bits (sprinting /
+        // moving / sneaking / swimming) and the velocity are stale then, so draining would burn
+        // stamina "for no reason". The pauseCount guard above does not catch most menus;
+        // UI::GameIsPaused does. IsShowingMenus is deliberately not used: its menuSystemVisible
+        // flag reads true during normal play, which blocked every drain.
+        auto* ui{ RE::UI::GetSingleton() };
+        const bool menuActive{ ui && ui->GameIsPaused() };
+        if (!menuActive) {
+            if (auto* moveAvo{ player->AsActorValueOwner() }) {
+                const auto drainStamina{ [&](float a_rate) {
+                    // Clamp the frame delta so a hitching frame (e.g. the first frame after a menu
+                    // open/close) cannot spike the drain. Under-draining during a hitch is fine.
+                    const float delta{ std::clamp(a_timer->delta, 0.0f, 0.1f) };
+                    float drain{ a_rate * delta };
+                    if (drain <= 0.0f) {
+                        return;
+                    }
+                    const float currentStamina{ moveAvo->GetActorValue(RE::ActorValue::kStamina) };
+                    if (drain > currentStamina) {
+                        drain = currentStamina;
+                    }
+                    if (drain > 0.0f) {
+                        moveAvo->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -drain);
+                    }
+                } };
+                // Player movement check. Actor::IsMoving() reads the NPC AI movementController,
+                // which is null for the player, so it always returns false and blocked all three
+                // drains below. Use the character controller's actual linear velocity instead
+                // (Actor::GetLinearVelocity -> process -> charCtrl -> velocity), which is set for
+                // the player. The epsilon filters idle jitter (<1 u/s) and small vertical bobbing;
+                // walking is ~80 u/s and sneaking ~40 u/s, so 5.0 cleanly separates moving from still.
+                constexpr float kMoveEpsilon{ 5.0f };
+                RE::NiPoint3 moveVel;
+                player->GetLinearVelocity(moveVel);
+                const bool isMoving{ moveVel.Length() > kMoveEpsilon };
+                // Sprint: replaces the vanilla sprint drain (vanilla sprint GMSTs zeroed at install).
+                // Gated on the velocity check so the drain only runs while actually sprint-moving.
+                if (state->IsSprinting() && isMoving) {
+                    drainStamina(GetMovementStaminaCost(g_sprintBase, player));
+                }
+                // Sneak: per-second drain while sneak-MOVING (gated on the velocity check so standing
+                // still in sneak mode does not drain). When stamina can no longer sustain sneaking
+                // (below the per-second cost, mirroring the SetSneaking deny threshold), force the
+                // actor out of the sneak state so the player cannot sneak-walk on insufficient stamina.
+                if (state->IsSneaking()) {
+                    const float sneakCost{ GetMovementStaminaCost(g_sneakBase, player) };
+                    if (isMoving) {
+                        drainStamina(sneakCost);
+                    }
+                    if (moveAvo->GetActorValue(RE::ActorValue::kStamina) < sneakCost && g_originalSetSneaking) {
+                        // Replicate the vanilla force-exit (BSTEventSink_UserEventEnabledEvent_::Handle):
+                        // process the sneak-action release through PlayerControls (id 42350, action 0x3b,
+                        // value 2), clear the sneak state, then reset the movement input (id 37592). This
+                        // releases the crouch posture AND the stealth HUD while the actor keeps moving;
+                        // the v1 per-frame sneak-bit clear did not release the posture.
+                        if (g_playerControlsSub) {
+                            g_playerControlsSub(RE::PlayerControls::GetSingleton(), 0x3b, 2);
+                        }
+                        g_originalSetSneaking(player, false);
+                        if (g_movementInputReset) {
+                            g_movementInputReset(player);
+                        }
+                    }
+                }
+                // Swim: per-second drain while actually swimming (moving through water). Gated on
+                // the velocity check so merely being in water (treading/standing) does not drain. The
+                // drained state (no-regen + movement type swap) is handled above and stays keyed on
+                // the swim state.
+                if (state->IsSwimming() && isMoving) {
+                    drainStamina(GetMovementStaminaCost(g_swimBase, player));
                 }
             }
         }
@@ -1224,21 +1456,9 @@ namespace
         // The early return keeps g_prevAttackState at the draw state so the next frame sees a cancel
         // (draw -> kNone), never a release, so no shot cost charged.
         if (g_drawInterruptArmed) {
-            // Shot cost = the stamina required to fire the ammo: fStaminaAttack{Bow,Crossbow}Base x
-            // (1 + weight/100) — the same formula the release branch below charges. Read live via
-            // GetFloat(); negatives clamp to 0. A missing base leaves shotCost at 0 (free shot -> no
-            // interrupt), matching the release branch's "no base -> no charge".
-            RE::Setting* shotBase{ g_attackBase[static_cast<std::size_t>(type)] };
-            float shotCost{ 0.0f };
-            if (shotBase) {
-                shotCost = shotBase->GetFloat();
-                if (shotCost < 0.0f) {
-                    shotCost = 0.0f;
-                }
-                shotCost *= (1.0f + weap->weight / 100.0f);
-                // Equipment-load multiplier (Part B): scale the shot cost by carry weight.
-                shotCost *= GetEquipmentLoadMultiplier(player);
-            }
+            // Shot cost = the stamina required to fire the ammo (formula in GetShotCost). A missing
+            // base leaves shotCost at 0 (free shot -> no interrupt), matching the release branch.
+            const float shotCost{ GetShotCost(weap, player, type) };
 
             auto* interruptAvo{ player->AsActorValueOwner() };
             const float curStamina{ interruptAvo->GetActorValue(RE::ActorValue::kStamina) };
@@ -1265,24 +1485,15 @@ namespace
         const bool isReleasing{ attackState == RE::ATTACK_STATE_ENUM::kBowReleasing
             || attackState == RE::ATTACK_STATE_ENUM::kBowReleased };
         if (wasDrawing && isReleasing) {
-            RE::Setting* shotBase{ g_attackBase[static_cast<std::size_t>(type)] };
-            if (shotBase) {
-                float shotCost{ shotBase->GetFloat() };
-                if (shotCost < 0.0f) {
-                    shotCost = 0.0f;
+            float shotCost{ GetShotCost(weap, player, type) };
+            if (shotCost > 0.0f) {
+                auto* shotAvo{ player->AsActorValueOwner() };
+                const float curStamina{ shotAvo->GetActorValue(RE::ActorValue::kStamina) };
+                if (shotCost > curStamina) {
+                    shotCost = curStamina;
                 }
-                shotCost *= (1.0f + weap->weight / 100.0f);
-                // Equipment-load multiplier (Part B): scale the shot cost by carry weight.
-                shotCost *= GetEquipmentLoadMultiplier(player);
                 if (shotCost > 0.0f) {
-                    auto* shotAvo{ player->AsActorValueOwner() };
-                    const float curStamina{ shotAvo->GetActorValue(RE::ActorValue::kStamina) };
-                    if (shotCost > curStamina) {
-                        shotCost = curStamina;
-                    }
-                    if (shotCost > 0.0f) {
-                        shotAvo->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -shotCost);
-                    }
+                    shotAvo->ModActorValue(RE::ACTOR_VALUE_MODIFIER::kDamage, RE::ActorValue::kStamina, -shotCost);
                 }
             }
         }
@@ -1304,7 +1515,7 @@ namespace
             baseValue = 0.0f;
         }
 
-        // rate = base x (1 + weight/100) x carryMult; staminaMult fixed at 1.0 (see comment above).
+        // rate = base x (1 + weight/100) x equiploadFactor; staminaMult fixed at 1.0 (see comment above).
         const float rate{ baseValue * (1.0f + weap->weight / 100.0f) * GetEquipmentLoadMultiplier(player) };
         float drain{ rate * a_timer->delta };
         if (drain <= 0.0f) {
@@ -1580,6 +1791,15 @@ void InstallAttributesManagement()
     constexpr std::uint32_t kPlayerControlsSubId{ 42350 };
     if (const auto addr{ REL::RelocationID{ kPlayerControlsSubId, kPlayerControlsSubId }.address() }; addr != 0) {
         g_playerControlsSub = reinterpret_cast<PlayerControlsSubFn>(addr);
+        // Detour the dispatcher to deny the voluntary sneak re-entry (posture lever) below the
+        // sneak-walk cost. The gate allows the existing callers (bow draw actionID 0x34, force-
+        // unsneak with IsSneaking()==true); see PlayerControlsSub_Hook. A failed install only
+        // disables the re-entry deny; the draw interrupt still uses g_playerControlsSub.
+        if (InstallDetour(addr, &PlayerControlsSub_Hook, g_originalPlayerControlsSub)) {
+            logger::info("Dragonsong: sneak re-entry deny hook installed (id {}).", kPlayerControlsSubId);
+        } else {
+            logger::error("Dragonsong: failed to install the sneak re-entry deny hook (id {}); re-entry deny disabled.", kPlayerControlsSubId);
+        }
     } else {
         logger::error("Dragonsong: Address Library id {} (PlayerControls::sub) not found for this game version; draw interrupt disabled.", kPlayerControlsSubId);
     }
@@ -1592,6 +1812,41 @@ void InstallAttributesManagement()
         g_getPowerAttackContext = reinterpret_cast<GetPowerAttackContextFn>(addr);
     } else {
         logger::error("Dragonsong: Address Library id {} (power-attack context) not found for this game version; entry 27 disabled.", kGetPowerAttackContextId);
+    }
+
+    // ---- Movement stamina: sneak deny + jump deny (manual signatures) -----------------------
+    // Installed BEFORE the magicka block so the magicka early-returns cannot block these hooks.
+    // Independent: a missing id or a failed install logs one line and skips only that hook.
+    constexpr std::uint32_t kSetSneakingId{ 37951 };
+    if (const auto addr{ REL::RelocationID{ kSetSneakingId, kSetSneakingId }.address() }; addr != 0) {
+        if (InstallDetour(addr, &SetSneaking_Hook, g_originalSetSneaking)) {
+            logger::info("Dragonsong: sneak deny hook installed (id {}).", kSetSneakingId);
+        } else {
+            logger::error("Dragonsong: failed to install the sneak deny hook (id {}); sneak deny disabled.", kSetSneakingId);
+        }
+    } else {
+        logger::error("Dragonsong: Address Library id {} (Actor::SetSneaking) not found for this game version; sneak deny disabled.", kSetSneakingId);
+    }
+
+    constexpr std::uint32_t kJumpId{ 37257 };
+    if (const auto addr{ REL::RelocationID{ kJumpId, kJumpId }.address() }; addr != 0) {
+        if (InstallDetour(addr, &Jump_Hook, g_originalJump)) {
+            logger::info("Dragonsong: jump deny hook installed (id {}).", kJumpId);
+        } else {
+            logger::error("Dragonsong: failed to install the jump deny hook (id {}); jump deny disabled.", kJumpId);
+        }
+    } else {
+        logger::error("Dragonsong: Address Library id {} (Actor::Jump) not found for this game version; jump deny disabled.", kJumpId);
+    }
+
+    // ---- Force-unsneak movement-input reset (FUN_14067fac0, id 37592) -----------------------
+    // Resolved once; called with the actor as the final step of the vanilla force-exit sequence
+    // when stamina runs out mid-sneak. Independent: a missing id only skips the movement reset.
+    constexpr std::uint32_t kMovementInputResetId{ 37592 };
+    if (const auto addr{ REL::RelocationID{ kMovementInputResetId, kMovementInputResetId }.address() }; addr != 0) {
+        g_movementInputReset = reinterpret_cast<MovementInputResetFn>(addr);
+    } else {
+        logger::error("Dragonsong: Address Library id {} (movement-input reset) not found for this game version; force-unsneak movement reset disabled.", kMovementInputResetId);
     }
 
     const auto target{ REL::RelocationID{ kSendActorValueUpdateId, kSendActorValueUpdateId }.address() };
