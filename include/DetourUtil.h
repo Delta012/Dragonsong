@@ -4,20 +4,9 @@
 #include <cstdint>
 #include <limits>
 
-// Decodes the x86-64 instruction at `addr` and returns its length in bytes. If `out_ripDisp` is
-// non-null and the instruction has a RIP-relative memory operand, *out_ripDisp receives the byte
-// offset (from `addr`) of that operand's disp32 field; otherwise *out_ripDisp is set to -1.
-//
-// This is a minimal instruction-LENGTH decoder: it walks prefixes, the opcode
-// (including the 0F / 0F38 / 0F3A escape maps), the ModRM+SIB+disp bytes, and
-// the immediate, but it never decodes operands or semantics. It is used only to
-// find whole-instruction boundaries so a detour can relocate a whole number of
-// instructions into a trampoline instead of splitting one in half.
-//
-// Returns 0 if the bytes at `addr` cannot be decoded as a valid instruction of
-// at most 15 bytes (the x86-64 maximum). Validated against capstone at every
-// instruction boundary across the entire .text of SkyrimSE.exe 1.6.1170
-// (0 mismatches over ~4.09M instructions).
+// Length-only x86-64 decoder (a detour only needs whole-instruction lengths, so operands and
+// semantics are never decoded). Returns 0 if undecodable or longer than 15 bytes (the x86-64 max).
+// `out_ripDisp`, if non-null, gets the RIP-relative disp32 offset from `addr`, else -1.
 static inline std::size_t DecodeInstruction(std::uintptr_t addr, std::ptrdiff_t* out_ripDisp) noexcept
 {
     if (out_ripDisp) {
@@ -28,7 +17,7 @@ static inline std::size_t DecodeInstruction(std::uintptr_t addr, std::ptrdiff_t*
     bool op66 = false;  // 0x66 operand-size prefix seen
     bool rexw = false;  // REX.W seen
 
-    // Phase 1: legacy prefixes + REX. The last REX byte wins (matches capstone).
+    // The last REX byte wins.
     for (;;) {
         const std::uint8_t b = p[i];
         if (b == 0x66) {
@@ -46,7 +35,6 @@ static inline std::size_t DecodeInstruction(std::uintptr_t addr, std::ptrdiff_t*
         }
     }
 
-    // Phase 2: opcode, tracking the 0F / 0F38 / 0F3A escape maps.
     std::uint8_t op = p[i];
     ++i;
     bool map0f = false, map38 = false, map3a = false;
@@ -67,7 +55,6 @@ static inline std::size_t DecodeInstruction(std::uintptr_t addr, std::ptrdiff_t*
         }
     }
 
-    // Phase 3: does the instruction have a ModRM byte, and how big is the immediate?
     bool hasModRM = false;
     std::size_t imm = 0;
     if (map38 || map3a) {
@@ -202,7 +189,6 @@ static inline std::size_t DecodeInstruction(std::uintptr_t addr, std::ptrdiff_t*
         }
     }
 
-    // Phase 4: ModRM + SIB + displacement.
     if (hasModRM) {
         const std::uint8_t modrm = p[i];
         ++i;
@@ -253,7 +239,6 @@ static inline std::size_t DecodeInstruction(std::uintptr_t addr, std::ptrdiff_t*
         }
     }
 
-    // Phase 5: immediate.
     i += imm;
 
     return (i <= 15) ? i : 0;
@@ -265,10 +250,10 @@ static inline std::size_t InstructionLength(std::uintptr_t addr) noexcept
     return DecodeInstruction(addr, nullptr);
 }
 
-// Installs a detour at `target` via the SKSE trampoline; `original` is set to a stub that
-// resumes the original function. The detour relocates a WHOLE number of instructions
-// (enough to cover the 5-byte jump) into the trampoline so no instruction is split.
-// Returns false if `target` is null or the bytes at `target` cannot be decoded.
+// Installs a detour at `target` via the SKSE trampoline; `original` is set to a stub that resumes
+// the original function. The detour relocates a WHOLE number of instructions (enough to cover the
+// 5-byte jump) into the trampoline so no instruction is split. Returns false if `target` is null
+// or the bytes at `target` cannot be decoded.
 template<typename Fn>
 bool InstallDetour(std::uintptr_t target, Fn hook, Fn& original) noexcept
 {
@@ -276,8 +261,8 @@ bool InstallDetour(std::uintptr_t target, Fn hook, Fn& original) noexcept
         return false;
     }
 
-    // Accumulate whole instructions until we have at least 5 bytes to relocate.
-    // Track any RIP-relative disp32 fields so they can be re-based in the trampoline copy.
+    // Accumulate whole instructions until at least 5 bytes are available to relocate, tracking any
+    // RIP-relative disp32 fields so they can be re-based in the trampoline copy.
     std::size_t n = 0;
     std::ptrdiff_t ripDispOffsets[8];
     std::size_t ripDispCount = 0;
@@ -297,8 +282,8 @@ bool InstallDetour(std::uintptr_t target, Fn hook, Fn& original) noexcept
     auto* returnStub{ static_cast<std::uint8_t*>(trampoline.allocate(n + 5)) };
     REL::safe_write(reinterpret_cast<std::uintptr_t>(returnStub), reinterpret_cast<const void*>(target), n);
 
-    // Re-base RIP-relative disp32 fields: the trampoline copy must resolve the same absolute
-    // address as the original, so disp' = disp + (target - returnStub). Refuse the detour if the
+    // Re-base the RIP-relative disp32 fields: the trampoline copy must resolve the same absolute
+    // address as the original, so disp' = disp + (target - returnStub). Refuse the detour when the
     // trampoline is too far for the delta to fit in a signed 32-bit displacement.
     if (ripDispCount > 0) {
         const std::int64_t delta = static_cast<std::int64_t>(target) -
