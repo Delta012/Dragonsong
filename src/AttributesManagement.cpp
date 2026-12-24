@@ -1138,8 +1138,8 @@ namespace
             return;
         }
 
-        // "Drained" = swimming with insufficient stamina; computed before the regen block so it can
-        // gate it. The flash + message fire only once on the transition into the drained state.
+        // "Drained" = swimming with insufficient stamina. The flash + message fire only once on the
+        // transition into the drained state.
         bool swimDrained{ false };
         if (state->IsSwimming()) {
             const float swimRate{ GetMovementStaminaCost(g_swimBase, player) };
@@ -1157,12 +1157,14 @@ namespace
         }
         g_prevSwimDrained = swimDrained;
 
-        // Suppress stamina regen while power attacking / blocking / charging a spell. Re-raise the
-        // per-AV regen delay every frame; only raise, never lower, so the larger depletion delay
-        // survives. 0.1 must exceed the largest frame delta so the countdown never hits 0 (safe to ~10 fps).
+        // Suppress stamina regen while power attacking / blocking / charging a spell / sneaking /
+        // swimming. Re-raise the per-AV regen delay every frame; only raise, never lower, so the
+        // larger depletion delay survives. 0.1 must exceed the largest frame delta so the countdown
+        // never hits 0 (safe to ~10 fps).
         {
             constexpr float kRegenBlockDelay{ 0.1f };
-            if (player->IsPowerAttacking() || player->IsBlocking() || player->WhoIsCasting() != 0 || swimDrained) {
+            if (player->IsPowerAttacking() || player->IsBlocking() || player->WhoIsCasting() != 0
+                || state->IsSneaking() || state->IsSwimming()) {
                 const float currentDelay{ player->GetRegenDelay(RE::ActorValue::kStamina) };
                 if (kRegenBlockDelay > currentDelay) {
                     player->UpdateRegenDelay(RE::ActorValue::kStamina, kRegenBlockDelay);
@@ -1200,6 +1202,13 @@ namespace
                 RE::NiPoint3 moveVel;
                 player->GetLinearVelocity(moveVel);
                 const bool isMoving{ moveVel.Length() > kMoveEpsilon };
+                // Player movement input (WASD/stick); zero when no movement key is held. The swim drain must
+                // require this: IsSwimming() is a passive state, so water drift / treading-water bobbing produce
+                // velocity without input and would otherwise burn stamina. Sprint/sneak are gated on their own
+                // state bits (IsSprinting/IsSneaking), which require input activation, so they need no input check.
+                constexpr float kMoveInputEpsilon{ 0.1f };
+                auto* pc{ RE::PlayerControls::GetSingleton() };
+                const bool hasMoveInput{ pc && pc->data.moveInputVec.Length() > kMoveInputEpsilon };
                 // Sprint: replaces the vanilla sprint drain (vanilla sprint GMSTs zeroed at install).
                 if (state->IsSprinting() && isMoving) {
                     drainStamina(GetMovementStaminaCost(g_sprintBase, player));
@@ -1224,7 +1233,7 @@ namespace
                         }
                     }
                 }
-                if (state->IsSwimming() && isMoving) {
+                if (state->IsSwimming() && isMoving && hasMoveInput) {
                     drainStamina(GetMovementStaminaCost(g_swimBase, player));
                 }
             }
